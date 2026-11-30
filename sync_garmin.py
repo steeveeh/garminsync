@@ -12,6 +12,8 @@ from google.oauth2.service_account import Credentials
 BASE_URL = "https://personal.connectapi.garmin.com"
 TOKEN_URL = f"{BASE_URL}/personalapitoken-service/personal-api/personal-api-key/token"
 TAB_NAME = "Garmin_Rich"
+MONTHLY_TAB_NAME = "Monthly_Summary"
+YEARLY_TAB_NAME = "Yearly_Summary"
 
 HEADERS = [
     "Date",
@@ -43,6 +45,27 @@ HEADERS = [
     "Run Elevation Gain (m)",
 ]
 
+SUMMARY_HEADERS = [
+    "Period",
+    "Days Tracked",
+    "Run Days",
+    "Total Run (km)",
+    "Avg Run Pace (min/km)",
+    "Avg Run HR (bpm)",
+    "Avg Run Cadence (spm)",
+    "Total Run Elevation (m)",
+    "Strength Days",
+    "Total Strength (min)",
+    "Avg VO2 Max",
+    "Peak VO2 Max",
+    "Avg Resting HR (bpm)",
+    "Avg HRV (ms)",
+    "Avg Sleep Score",
+    "Avg Total Sleep (min)",
+    "Avg Body Battery High",
+    "Avg Stress",
+]
+
 
 def get_access_token(api_key: str) -> str:
     resp = requests.post(
@@ -69,7 +92,11 @@ def api_get(token: str, path: str, params: dict | None = None):
             return None
         if resp.status_code == 429:
             retry_after = resp.headers.get("Retry-After")
-            wait_s = int(retry_after) + 2 if (retry_after and retry_after.isdigit()) else min(65, 20 * (attempt + 1))
+            wait_s = (
+                int(retry_after) + 2
+                if (retry_after and retry_after.isdigit())
+                else min(65, 20 * (attempt + 1))
+            )
             print(f"Rate limited (429) on {path}; sleeping {wait_s}s...")
             time.sleep(wait_s)
             continue
@@ -104,7 +131,6 @@ def prefetch_bulk_maps(token: str, start_d: date, end_d: date):
     vo2_map = {}
     acts_by_date = defaultdict(list)
 
-    # 1. Body Battery in 28-day range chunks (instead of 1 call per day)
     for s_str, e_str in iter_subranges(start_d, end_d, max_days=28):
         bb_raw = api_get(
             token,
@@ -118,7 +144,8 @@ def prefetch_bulk_maps(token: str, start_d: date, end_d: date):
             if not d_key:
                 continue
             vals = [
-                pt[1] for pt in (entry.get("bodyBatteryValuesArray") or [])
+                pt[1]
+                for pt in (entry.get("bodyBatteryValuesArray") or [])
                 if isinstance(pt, list) and len(pt) >= 2 and pt[1] is not None
             ]
             high = entry.get("charged") if not vals else max(vals)
@@ -128,7 +155,6 @@ def prefetch_bulk_maps(token: str, start_d: date, end_d: date):
                 "" if low is None else low,
             )
 
-    # 2. VO2 Max in 28-day range chunks
     for s_str, e_str in iter_subranges(start_d, end_d, max_days=28):
         vo2_raw = api_get(token, f"/metrics-service/metrics/maxmet/daily/{s_str}/{e_str}") or []
         if isinstance(vo2_raw, dict):
@@ -140,7 +166,6 @@ def prefetch_bulk_maps(token: str, start_d: date, end_d: date):
             if d_key and val is not None:
                 vo2_map[d_key] = val
 
-    # 3. Activities in 28-day range chunks
     for s_str, e_str in iter_subranges(start_d, end_d, max_days=28):
         acts = api_get(
             token,
@@ -159,7 +184,6 @@ def prefetch_bulk_maps(token: str, start_d: date, end_d: date):
 
 
 def build_row_for_date(token: str, date_str: str, bb_map: dict, vo2_map: dict, acts_by_date: dict) -> list:
-    # Daily summary (RHR, steps, stress)
     summary = api_get(
         token,
         "/usersummary-service/usersummary/daily",
@@ -172,14 +196,12 @@ def build_row_for_date(token: str, date_str: str, bb_map: dict, vo2_map: dict, a
     steps = summary.get("totalSteps") or ""
     avg_stress = summary.get("averageStressLevel") or ""
 
-    # HRV
     hrv_raw = api_get(token, f"/hrv-service/hrv/{date_str}") or {}
     hrv_summary = hrv_raw.get("hrvSummary") or hrv_raw
     hrv_last_night = hrv_summary.get("lastNightAvg") or ""
     hrv_weekly_avg = hrv_summary.get("weeklyAvg") or ""
     hrv_status = hrv_summary.get("status") or ""
 
-    # Sleep
     sleep_raw = api_get(
         token,
         "/sleep-service/sleep/dailySleep",
@@ -202,7 +224,6 @@ def build_row_for_date(token: str, date_str: str, bb_map: dict, vo2_map: dict, a
         else ""
     )
 
-    # Training Status & Load
     ts_raw = api_get(token, f"/metrics-service/metrics/trainingstatus/aggregated/{date_str}") or {}
     latest_ts = (ts_raw.get("mostRecentTrainingStatus") or {}).get("latestTrainingStatusData") or {}
     device_ts = next(iter(latest_ts.values()), {}) if isinstance(latest_ts, dict) else {}
@@ -211,7 +232,6 @@ def build_row_for_date(token: str, date_str: str, bb_map: dict, vo2_map: dict, a
     acute_load = acute_load_dto.get("dailyTrainingLoadAcute") or ""
     load_ratio = acute_load_dto.get("dailyAcuteChronicWorkloadRatio") or ""
 
-    # Pre-fetched bulk maps
     bb_high, bb_low = bb_map.get(date_str, ("", ""))
     vo2_max = vo2_map.get(date_str, "")
     activities = acts_by_date.get(date_str, [])
@@ -301,6 +321,144 @@ def build_row_for_date(token: str, date_str: str, bb_map: dict, vo2_map: dict, a
     ]
 
 
+def to_float(val) -> float | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def mean_or_blank(vals: list[float], decimals: int = 1):
+    if not vals:
+        return ""
+    avg = sum(vals) / len(vals)
+    return round(avg) if decimals == 0 else round(avg, decimals)
+
+
+def aggregate_rows(rows: list[list], key_len: int) -> list[list]:
+    """Roll up daily Garmin_Rich rows by YYYY-MM (key_len=7) or YYYY (key_len=4)."""
+    buckets = defaultdict(list)
+    for row in rows:
+        if not row or not row[0] or len(str(row[0]).strip()) < key_len:
+            continue
+        period = str(row[0]).strip()[:key_len]
+        buckets[period].append(row)
+
+    out_rows = []
+    # Sort newest period first so top rows are always the most recent months/years
+    for period in sorted(buckets.keys(), reverse=True):
+        p_rows = buckets[period]
+        days_tracked = len(p_rows)
+
+        rhr_vals, hrv_vals, sleep_scores, sleep_mins = [], [], [], []
+        bb_highs, stress_vals, vo2_vals = [], [], []
+        strength_days, strength_mins = 0, 0.0
+        run_days, run_km_total, run_min_total, run_elev_total = 0, 0.0, 0.0, 0.0
+        run_hr_vals, run_cad_vals = [], []
+
+        for r in p_rows:
+            # Pad short rows safely
+            r = r + [""] * max(0, len(HEADERS) - len(r))
+            if (v := to_float(r[1])) is not None:
+                rhr_vals.append(v)
+            if (v := to_float(r[2])) is not None:
+                hrv_vals.append(v)
+            if (v := to_float(r[5])) is not None:
+                sleep_scores.append(v)
+            if (v := to_float(r[6])) is not None:
+                sleep_mins.append(v)
+            if (v := to_float(r[10])) is not None:
+                bb_highs.append(v)
+            if (v := to_float(r[12])) is not None:
+                stress_vals.append(v)
+            if (v := to_float(r[14])) is not None:
+                vo2_vals.append(v)
+
+            s_dur = to_float(r[19])
+            if s_dur is not None and s_dur > 0:
+                strength_days += 1
+                strength_mins += s_dur
+
+            r_km = to_float(r[20])
+            r_min = to_float(r[21])
+            if r_km is not None and r_km > 0:
+                run_days += 1
+                run_km_total += r_km
+                if r_min is not None and r_min > 0:
+                    run_min_total += r_min
+            if (v := to_float(r[23])) is not None:
+                run_hr_vals.append(v)
+            if (v := to_float(r[25])) is not None:
+                run_cad_vals.append(v)
+            if (v := to_float(r[26])) is not None:
+                run_elev_total += v
+
+        avg_pace = ""
+        if run_km_total > 0 and run_min_total > 0:
+            speed_mps = (run_km_total * 1000.0) / (run_min_total * 60.0)
+            avg_pace = format_pace(speed_mps)
+
+        out_rows.append([
+            period,
+            days_tracked,
+            run_days,
+            round(run_km_total, 1),
+            avg_pace,
+            mean_or_blank(run_hr_vals, 1),
+            mean_or_blank(run_cad_vals, 0),
+            round(run_elev_total) if run_elev_total > 0 else 0,
+            strength_days,
+            round(strength_mins, 1),
+            mean_or_blank(vo2_vals, 1),
+            round(max(vo2_vals), 1) if vo2_vals else "",
+            mean_or_blank(rhr_vals, 1),
+            mean_or_blank(hrv_vals, 1),
+            mean_or_blank(sleep_scores, 1),
+            mean_or_blank(sleep_mins, 0),
+            mean_or_blank(bb_highs, 1),
+            mean_or_blank(stress_vals, 1),
+        ])
+
+    return out_rows
+
+
+def write_summary_tab(spreadsheet, title: str, rows: list[list]):
+    try:
+        ws = spreadsheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=title, rows=max(200, len(rows) + 10), cols=len(SUMMARY_HEADERS))
+    ws.clear()
+    ws.update("A1", [SUMMARY_HEADERS] + rows, value_input_option="USER_ENTERED")
+    print(f"Rebuilt {title} with {len(rows)} row(s).")
+
+
+def rebuild_summaries_and_sort(spreadsheet, ws_rich):
+    all_values = ws_rich.get_all_values()
+    if len(all_values) <= 1:
+        return
+
+    data_rows = [r for r in all_values[1:] if r and r[0].strip()]
+    # Deduplicate by Date (keep latest) and sort chronologically
+    by_date = {r[0].strip()[:10]: r for r in data_rows}
+    sorted_rows = [by_date[d] for d in sorted(by_date.keys())]
+
+    if sorted_rows != data_rows:
+        ws_rich.clear()
+        ws_rich.update("A1", [HEADERS] + sorted_rows, value_input_option="USER_ENTERED")
+        print(f"Sorted {TAB_NAME} chronologically ({len(sorted_rows)} rows).")
+
+    monthly_rows = aggregate_rows(sorted_rows, key_len=7)
+    yearly_rows = aggregate_rows(sorted_rows, key_len=4)
+
+    write_summary_tab(spreadsheet, MONTHLY_TAB_NAME, monthly_rows)
+    write_summary_tab(spreadsheet, YEARLY_TAB_NAME, yearly_rows)
+
+
 def resolve_target_dates() -> list[str]:
     london_today = datetime.now(ZoneInfo("Europe/London")).date()
     start_str = os.environ.get("START_DATE", "").strip()
@@ -373,7 +531,7 @@ def main():
         if is_backfill:
             if i % 15 == 0 or i == len(target_dates):
                 print(f"Fetched {i}/{len(target_dates)} days ({date_str})...")
-            time.sleep(2.2)  # Keeps per-day calls comfortably under Garmin's per-minute rate limit
+            time.sleep(2.2)
 
     if batch_updates:
         ws.batch_update(batch_updates, value_input_option="USER_ENTERED")
@@ -382,6 +540,9 @@ def main():
     if rows_to_append:
         ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
         print(f"Batch-appended {len(rows_to_append)} new row(s).")
+
+    # Sort Garmin_Rich chronologically and rebuild Monthly_Summary + Yearly_Summary
+    rebuild_summaries_and_sort(spreadsheet, ws)
 
 
 if __name__ == "__main__":
