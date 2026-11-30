@@ -1,6 +1,7 @@
 import json
 import os
-from datetime import datetime, timedelta
+import time
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -43,7 +44,6 @@ def get_access_token(api_key: str) -> str:
         timeout=30,
     )
     resp.raise_for_status()
-    # Endpoint returns the bearer JWT either as raw text or JSON depending on gateway headers
     text = resp.text.strip().strip('"')
     if text.startswith("{"):
         return resp.json().get("access_token", "")
@@ -51,16 +51,24 @@ def get_access_token(api_key: str) -> str:
 
 
 def api_get(token: str, path: str, params: dict | None = None):
-    resp = requests.get(
-        f"{BASE_URL}{path}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        params=params,
-        timeout=30,
-    )
-    if resp.status_code in (204, 404):
-        return None
+    for attempt in range(3):
+        resp = requests.get(
+            f"{BASE_URL}{path}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            params=params,
+            timeout=30,
+        )
+        if resp.status_code in (204, 404):
+            return None
+        if resp.status_code == 429:
+            wait_s = 15 * (attempt + 1)
+            print(f"Rate limited on {path}; sleeping {wait_s}s...")
+            time.sleep(wait_s)
+            continue
+        resp.raise_for_status()
+        return resp.json() if resp.text.strip() else None
     resp.raise_for_status()
-    return resp.json() if resp.text.strip() else None
+    return None
 
 
 def format_pace(speed_mps: float | None) -> str:
@@ -221,10 +229,30 @@ def build_row_for_date(token: str, date_str: str) -> list:
     ]
 
 
+def resolve_target_dates() -> list[str]:
+    london_today = datetime.now(ZoneInfo("Europe/London")).date()
+    start_str = os.environ.get("START_DATE", "").strip()
+    end_str = os.environ.get("END_DATE", "").strip()
+
+    if start_str or end_str:
+        start_d = date.fromisoformat(start_str) if start_str else london_today - timedelta(days=2)
+        end_d = date.fromisoformat(end_str) if end_str else london_today
+        if end_d < start_d:
+            raise ValueError(f"END_DATE ({end_d}) cannot be earlier than START_DATE ({start_d})")
+        num_days = (end_d - start_d).days + 1
+        return [(start_d + timedelta(days=i)).isoformat() for i in range(num_days)]
+
+    # Default daily rolling window: D-2, D-1, Today
+    return [(london_today - timedelta(days=offset)).isoformat() for offset in (2, 1, 0)]
+
+
 def main():
     garmin_api_key = os.environ["GARMIN_PERSONAL_API_KEY"].strip()
     sheet_id = os.environ["GOOGLE_SHEET_ID"].strip()
     sa_info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+
+    target_dates = resolve_target_dates()
+    print(f"Syncing {len(target_dates)} day(s): {target_dates[0]} -> {target_dates[-1]}")
 
     creds = Credentials.from_service_account_info(
         sa_info,
@@ -236,7 +264,7 @@ def main():
     try:
         ws = spreadsheet.worksheet(TAB_NAME)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=TAB_NAME, rows=1000, cols=len(HEADERS))
+        ws = spreadsheet.add_worksheet(title=TAB_NAME, rows=3000, cols=len(HEADERS))
         ws.append_row(HEADERS, value_input_option="USER_ENTERED")
 
     existing_values = ws.get_all_values()
@@ -253,23 +281,31 @@ def main():
     }
 
     token = get_access_token(garmin_api_key)
-    london_today = datetime.now(ZoneInfo("Europe/London")).date()
+    is_backfill = len(target_dates) > 5
 
-    # Sync last 3 days (D-2, D-1, Today) to capture late-morning watch syncs cleanly
-    target_dates = [
-        (london_today - timedelta(days=offset)).isoformat()
-        for offset in (2, 1, 0)
-    ]
+    batch_updates = []
+    rows_to_append = []
 
-    for date_str in target_dates:
+    for i, date_str in enumerate(target_dates, start=1):
         row_data = build_row_for_date(token, date_str)
         if date_str in date_to_row_idx:
             row_num = date_to_row_idx[date_str]
-            ws.update(f"A{row_num}", [row_data], value_input_option="USER_ENTERED")
-            print(f"Updated row {row_num} for {date_str}")
+            batch_updates.append({"range": f"A{row_num}", "values": [row_data]})
         else:
-            ws.append_row(row_data, value_input_option="USER_ENTERED")
-            print(f"Appended new row for {date_str}")
+            rows_to_append.append(row_data)
+
+        if is_backfill:
+            if i % 15 == 0 or i == len(target_dates):
+                print(f"Fetched {i}/{len(target_dates)} days ({date_str})...")
+            time.sleep(0.25)  # Gentle pacing on multi-month backfills
+
+    if batch_updates:
+        ws.batch_update(batch_updates, value_input_option="USER_ENTERED")
+        print(f"Batch-updated {len(batch_updates)} existing row(s).")
+
+    if rows_to_append:
+        ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+        print(f"Batch-appended {len(rows_to_append)} new row(s).")
 
 
 if __name__ == "__main__":
