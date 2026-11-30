@@ -2,6 +2,15 @@ name: Sync Garmin Personal API to Google Sheets
 
 on:
   workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Optional backfill start date (YYYY-MM-DD). Leave blank for default 3-day sync."
+        required: false
+        type: string
+      end_date:
+        description: "Optional backfill end date (YYYY-MM-DD). Leave blank for default 3-day sync."
+        required: false
+        type: string
   schedule:
     # Runs daily at 07:30 UTC
     - cron: "30 7 * * *"
@@ -27,4 +36,6 @@ jobs:
           GARMIN_PERSONAL_API_KEY: ${{ secrets.GARMIN_PERSONAL_API_KEY }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          START_DATE: ${{ github.event.inputs.start_date }}
+          END_DATE: ${{ github.event.inputs.end_date }}
         run: python sync_garmin.py
